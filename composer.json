@@ -1,0 +1,16 @@
+{
+	"name": "weship/acs-sync-for-woocommerce",
+	"description": "PHP dependencies for the Weship ACS Sync for WooCommerce WordPress plugin (PDF merging for the Print Jobs feature).",
+	"type": "wordpress-plugin",
+	"license": "GPL-2.0-or-later",
+	"require": {
+		"php": ">=7.4",
+		"setasign/fpdi": "^2.6",
+		"setasign/fpdf": "^1.9"
+	},
+	"config": {
+		"platform": {
+			"php": "7.4"
+		}
+	}
+}
