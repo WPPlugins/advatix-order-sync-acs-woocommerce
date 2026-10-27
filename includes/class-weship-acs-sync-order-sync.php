@@ -27,6 +27,7 @@ class Weship_ACS_Sync_Order_Sync {
 	const META_GIFT_NOTE     = '_weship_acs_sync_gift_note';
 	const META_CANCEL_MESSAGE = '_weship_acs_sync_cancel_message';
 	const META_SYNC_HASH       = '_weship_acs_sync_sync_hash';
+	const META_SENT_HASH       = '_weship_acs_sync_sent_hash'; // md5 of the exact request body ACS last accepted — see sync_order().
 	const META_IS_CCP          = '_weship_acs_sync_is_ccp';
 	const META_LABEL           = '_weship_acs_sync_label';
 	const META_PACKING_SLIP    = '_weship_acs_sync_packing_slip';
@@ -34,6 +35,14 @@ class Weship_ACS_Sync_Order_Sync {
 	const META_FULFILLMENT_STATUS = '_weship_acs_sync_fulfillment_status'; // Shipped|Delivered, set from the ACS status webhook — independent of the WooCommerce order status.
 	const META_EVER_SYNCED     = '_weship_acs_sync_ever_synced'; // Set once sync_status first reaches 'synced'; never cleared, so the Sync Status column can keep showing "Synced" even after a later cancellation overwrites sync_status.
 	const DEFAULT_PHONE      = '999-999-9999';
+
+	/**
+	 * The only accepted date formats for the date-carrying order tags, as
+	 * documented in the Order Tags reference (Settings): "CustomerDOB-MM/DD/YYYY"
+	 * and "ShipDate-YYYY/MM/DD". See get_tag_date_error().
+	 */
+	const DOB_TAG_FORMAT       = 'm/d/Y';
+	const SHIP_DATE_TAG_FORMAT = 'Y/m/d';
 
 	/**
 	 * 800 Program (CCP) product-type tags.
@@ -78,6 +87,14 @@ class Weship_ACS_Sync_Order_Sync {
 	private $is_writing = false;
 
 	/**
+	 * Order IDs saved during this request, waiting for maybe_resync_on_update()
+	 * at shutdown — see queue_resync_on_update().
+	 *
+	 * @var array<int,true>
+	 */
+	private $resync_queue = array();
+
+	/**
 	 * Constructor.
 	 *
 	 * @param Weship_ACS_Sync_Api_Client $api    API client.
@@ -94,7 +111,47 @@ class Weship_ACS_Sync_Order_Sync {
 
 		// Re-send already-synced orders to ACS when their address,
 		// tags or line items change (e.g. edited on the order screen).
-		add_action( 'woocommerce_update_order', array( $this, 'maybe_resync_on_update' ), 20, 1 );
+		add_action( 'woocommerce_update_order', array( $this, 'queue_resync_on_update' ), 20, 1 );
+	}
+
+	/**
+	 * Note that an order was saved, and resync it once at the end of the
+	 * request instead of on every save.
+	 *
+	 * A single "Update" on the order edit screen saves the order several
+	 * times, one per meta box on woocommerce_process_shop_order_meta: items
+	 * (priority 10), our tags/gift note (20), then address/status (40), each
+	 * firing woocommerce_update_order. Resyncing on each one sent ACS one
+	 * request per changed section — the earlier ones with data the later
+	 * saves hadn't written yet. woocommerce_update_order also fires before
+	 * WC_Abstract_Order::save() has saved the line items, so a resync from
+	 * inside the hook can see stale items. Deferring to shutdown sends the
+	 * final state once.
+	 *
+	 * @param int $order_id Order ID.
+	 */
+	public function queue_resync_on_update( $order_id ) {
+		// Our own result writes are not edits — see $is_writing's docblock.
+		if ( $this->is_writing || ! $order_id ) {
+			return;
+		}
+
+		if ( ! $this->resync_queue ) {
+			add_action( 'shutdown', array( $this, 'process_resync_queue' ) );
+		}
+		$this->resync_queue[ (int) $order_id ] = true;
+	}
+
+	/**
+	 * Run maybe_resync_on_update() once for every order saved this request.
+	 */
+	public function process_resync_queue() {
+		$order_ids          = array_keys( $this->resync_queue );
+		$this->resync_queue = array();
+
+		foreach ( $order_ids as $order_id ) {
+			$this->maybe_resync_on_update( $order_id );
+		}
 	}
 
 	/**
@@ -122,12 +179,28 @@ class Weship_ACS_Sync_Order_Sync {
 		}
 
 		// Order delay flag: queue for the cron instead of sending now.
-		if ( 'yes' === Weship_ACS_Sync_Api_Client::get_setting( 'order_delay', 'no' ) ) {
+		if ( $this->should_queue( $order ) ) {
 			$this->queue_order( $order );
 			return;
 		}
 
 		$this->sync_order( $order );
+	}
+
+	/**
+	 * Whether the order should be queued for the retry scheduler (Order
+	 * Delay enabled) rather than sent now.
+	 *
+	 * An order with invalid date tags is never queued: sync_order() rejects
+	 * it straight away instead, so the error shows on the order immediately
+	 * rather than only once the scheduler gets to it.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return bool
+	 */
+	private function should_queue( WC_Order $order ) {
+		return 'yes' === Weship_ACS_Sync_Api_Client::get_setting( 'order_delay', 'no' )
+			&& '' === $this->get_tag_date_error( $this->get_order_tags( $order ) );
 	}
 
 	/**
@@ -209,7 +282,8 @@ class Weship_ACS_Sync_Order_Sync {
 	}
 
 	/**
-	 * Fires on every order save. Re-sends the order to ACS when its
+	 * Runs at shutdown for each order saved during the request (see
+	 * queue_resync_on_update()). Re-sends the order to ACS when its
 	 * address, tags or line items changed since our last attempt.
 	 *
 	 * ACS has no partial-update endpoint — an updated order is
@@ -277,7 +351,7 @@ class Weship_ACS_Sync_Order_Sync {
 		}
 
 		// Order delay flag: queue for the cron instead of sending now.
-		if ( 'yes' === Weship_ACS_Sync_Api_Client::get_setting( 'order_delay', 'no' ) ) {
+		if ( $this->should_queue( $order ) ) {
 			$this->queue_order( $order );
 			return;
 		}
@@ -329,25 +403,68 @@ class Weship_ACS_Sync_Order_Sync {
 	 * @param WC_Order $order     Order.
 	 * @param bool     $is_update Whether this is a resync of an already-synced order
 	 *                            (address/tags/items changed), vs. the initial sync.
+	 * @param bool     $force     Send even if the request is identical to the one ACS
+	 *                            last accepted (manual "Sync Order" button).
 	 * @return bool Success.
 	 */
-	public function sync_order( WC_Order $order, $is_update = false ) {
+	public function sync_order( WC_Order $order, $is_update = false, $force = false ) {
 		$this->is_writing = true;
 
-		if ( 'yes' === Weship_ACS_Sync_Api_Client::get_setting( 'ccp_enabled', 'no' ) ) {
-			$result = $this->sync_order_ccp( $order, $is_update );
+		$is_ccp    = 'yes' === Weship_ACS_Sync_Api_Client::get_setting( 'ccp_enabled', 'no' );
+		$tag_error = $this->get_tag_date_error( $this->get_order_tags( $order ) );
+
+		if ( '' !== $tag_error ) {
+			// Invalid ShipDate/CustomerDOB tag: never send it to ACS. Log it
+			// against the same event the send would have used, so it shows up
+			// in the order's "View Logs" alongside its other sync attempts.
+			$log_event = $is_update ? 'update_order' : ( $is_ccp ? 'ccp_save_order' : 'create_order' );
+			$result    = array(
+				'success'          => false,
+				'code'             => 0,
+				'body'             => $tag_error,
+				'log_id'           => $this->logger->log( $log_event, 'outbound', '', $order->get_id(), 'error', $tag_error, (string) wp_json_encode( $this->build_sync_payload( $order ) ) ),
+				'timed_out'        => false,
+				'validation_error' => true,
+			);
 		} else {
-			$payload = $this->build_acs_payload( $order );
+			if ( $is_ccp ) {
+				/**
+				 * Filter the ACS 800 Program (CCP) order payload before it is sent.
+				 *
+				 * @param array    $payload Payload.
+				 * @param WC_Order $order   Order.
+				 */
+				$payload = apply_filters( 'weship_acs_sync_ccp_order_payload', $this->build_ccp_payload( $order ), $order );
+			} else {
+				/**
+				 * Filter the ACS order payload before it is sent.
+				 *
+				 * @param array    $payload Payload.
+				 * @param WC_Order $order   Order.
+				 */
+				$payload = apply_filters( 'weship_acs_sync_order_payload', $this->build_acs_payload( $order ), $order );
+			}
 
-			/**
-			 * Filter the ACS order payload before it is sent.
-			 *
-			 * @param array    $payload Payload.
-			 * @param WC_Order $order   Order.
-			 */
-			$payload = apply_filters( 'weship_acs_sync_order_payload', $payload, $order );
+			// Never send ACS the same request twice: if this exact body is
+			// what ACS last accepted for the order, there is nothing new to
+			// send (e.g. a tag was changed that doesn't map to any payload
+			// field). Only a successful send is remembered, so a failed or
+			// timed-out attempt can still be retried with the same data. The
+			// manual "Sync Order" button passes $force and always resends.
+			$request_hash = md5( (string) wp_json_encode( $payload ) );
 
-			$result = $this->api->create_order( $payload, $order->get_id(), $is_update ? 'update_order' : 'create_order' );
+			if ( ! $force && $request_hash === (string) $order->get_meta( self::META_SENT_HASH ) ) {
+				$this->skip_unchanged_request( $order, $payload, $is_update ? 'update_order' : ( $is_ccp ? 'ccp_save_order' : 'create_order' ) );
+				return true;
+			}
+
+			$result = $is_ccp
+				? $this->sync_order_ccp( $order, $payload, $is_update )
+				: $this->api->create_order( $payload, $order->get_id(), $is_update ? 'update_order' : 'create_order' );
+
+			if ( $result['success'] ) {
+				$order->update_meta_data( self::META_SENT_HASH, $request_hash );
+			}
 		}
 
 		// Record the payload we just attempted — success or not. This lets
@@ -399,7 +516,17 @@ class Weship_ACS_Sync_Order_Sync {
 			}
 			$order->update_meta_data( self::META_SYNC_MESSAGE, wp_strip_all_tags( (string) $message ) );
 
-			if ( $timed_out ) {
+			if ( ! empty( $result['validation_error'] ) ) {
+				$order->add_order_note(
+					sprintf(
+						/* translators: %s: validation error message */
+						$is_update
+							? __( 'WSE ACS Sync: order update NOT sent to ACS. %s', 'weship-acs-sync-for-woocommerce' )
+							: __( 'WSE ACS Sync: order NOT sent to ACS. %s', 'weship-acs-sync-for-woocommerce' ),
+						$message
+					)
+				);
+			} elseif ( $timed_out ) {
 				$order->add_order_note(
 					sprintf(
 						/* translators: %s: error message */
@@ -431,6 +558,33 @@ class Weship_ACS_Sync_Order_Sync {
 	}
 
 	/**
+	 * Finish a sync_order() call whose request is identical to the one ACS
+	 * last accepted, without sending it.
+	 *
+	 * ACS already holds exactly this data, so the order is marked synced
+	 * (that also repairs the status if a later duplicate attempt had failed).
+	 * META_SYNC_HASH is refreshed so maybe_resync_on_update() doesn't keep
+	 * re-evaluating the same change. Logged as 'skipped' so it shows in
+	 * "View Logs", but no order note is added.
+	 *
+	 * @param WC_Order $order   Order.
+	 * @param array    $payload The request that would have been sent.
+	 * @param string   $event   Log event the send would have used.
+	 */
+	private function skip_unchanged_request( WC_Order $order, array $payload, $event ) {
+		$message = __( 'No changes since the last request accepted by ACS — not sent again.', 'weship-acs-sync-for-woocommerce' );
+
+		$this->logger->log( $event, 'outbound', '', $order->get_id(), 'skipped', $message, (string) wp_json_encode( $payload ) );
+
+		$order->update_meta_data( self::META_SYNC_HASH, $this->payload_hash( $order ) );
+		$order->update_meta_data( self::META_SYNC_STATUS, 'synced' );
+		$order->update_meta_data( self::META_SYNC_MESSAGE, $message );
+		$order->save();
+
+		$this->is_writing = false;
+	}
+
+	/**
 	 * Send an order through the ACS 800 Program (CCP) and capture the
 	 * shipping label / packing slip URLs from the response.
 	 *
@@ -438,20 +592,11 @@ class Weship_ACS_Sync_Order_Sync {
 	 * the CCP response.
 	 *
 	 * @param WC_Order $order     Order.
+	 * @param array    $payload   Filtered CCP payload (see sync_order()).
 	 * @param bool     $is_update Whether this is a resync of an already-synced order.
 	 * @return array{success:bool,code:int,body:array|string}
 	 */
-	private function sync_order_ccp( WC_Order $order, $is_update = false ) {
-		$payload = $this->build_ccp_payload( $order );
-
-		/**
-		 * Filter the ACS 800 Program (CCP) order payload before it is sent.
-		 *
-		 * @param array    $payload Payload.
-		 * @param WC_Order $order   Order.
-		 */
-		$payload = apply_filters( 'weship_acs_sync_ccp_order_payload', $payload, $order );
-
+	private function sync_order_ccp( WC_Order $order, array $payload, $is_update = false ) {
 		$result = $this->api->ccp_save_order( $payload, $order->get_id(), $is_update ? 'update_order' : 'ccp_save_order' );
 
 		if ( is_array( $result['body'] ) ) {
@@ -544,6 +689,9 @@ class Weship_ACS_Sync_Order_Sync {
 
 			$order->update_meta_data( self::META_SYNC_STATUS, 'cancelled' );
 			$order->update_meta_data( self::META_CANCEL_MESSAGE, $message );
+			// ACS no longer holds the last request we sent, so a later "Sync
+			// Order" with the same data is a genuine resend, not a duplicate.
+			$order->delete_meta_data( self::META_SENT_HASH );
 			$order->add_order_note(
 				sprintf(
 					/* translators: %s: message returned by ACS */
@@ -595,6 +743,15 @@ class Weship_ACS_Sync_Order_Sync {
 		);
 
 		foreach ( $orders as $order ) {
+			// A 'failed' order whose date tags are still invalid would only
+			// fail validation again (and add another identical log row/note
+			// every run) — it waits for the tags to be corrected, which
+			// triggers a resync via maybe_resync_on_update(). 'pending'
+			// (queued) orders still go through, so a ship date that has
+			// slipped into the past while queued gets reported.
+			if ( 'failed' === $order->get_meta( self::META_SYNC_STATUS ) && '' !== $this->get_tag_date_error( $this->get_order_tags( $order ) ) ) {
+				continue;
+			}
 			$this->sync_order( $order );
 		}
 	}
@@ -616,7 +773,7 @@ class Weship_ACS_Sync_Order_Sync {
 			$product = $item->get_product();
 			$qty     = (int) $item->get_quantity();
 			$items[] = array(
-				'sku'      => $product && $product->get_sku() ? $product->get_sku() : 'N/A',
+				'sku'      => $product && $product->get_sku() ? $product->get_sku() : null,
 				'price'    => $qty > 0 ? (string) wc_format_decimal( (float) $item->get_total() / $qty, 2 ) : '0.0',
 				'quantity' => $qty,
 			);
@@ -752,7 +909,7 @@ class Weship_ACS_Sync_Order_Sync {
 			$weight  = $product && $product->get_weight() ? (float) $product->get_weight() : 0.0;
 
 			$item_data = array(
-				'productSKU'     => $product && $product->get_sku() ? $product->get_sku() : 'N/A',
+				'productSKU'     => $product && $product->get_sku() ? $product->get_sku() : null,
 				'quantity'       => $qty,
 				'price'          => $qty > 0 ? (string) wc_format_decimal( (float) $item->get_total() / $qty, 2 ) : '0.0',
 				'productName'    => $item->get_name(),
@@ -760,8 +917,12 @@ class Weship_ACS_Sync_Order_Sync {
 				'ccpProductType' => $this->product_meta_with_parent_fallback( $product, '_weship_acs_sync_ccp_product_type' ),
 				'pctAlcohol'     => $this->product_meta_with_parent_fallback( $product, '_weship_acs_sync_pct_alcohol' ),
 				'bottleSize'     => $this->product_meta_with_parent_fallback( $product, '_weship_acs_sync_bottle_size' ),
-				'weight'         => $weight * $qty,
 			);
+
+			// Omit weight entirely when the product has none, rather than sending 0.
+			if ( $weight * $qty > 0 ) {
+				$item_data['weight'] = $weight * $qty;
+			}
 
 			/**
 			 * Filter a single CCP order item before it is sent.
@@ -859,8 +1020,8 @@ class Weship_ACS_Sync_Order_Sync {
 	 *
 	 * Ports the tag loop in getAcsOrderRequest():
 	 * - "IcePack" -> icePack=1
-	 * - "customerdob-YYYYMMDD" -> customerDOB
-	 * - "shipdate-YYYYMMDD" -> shipByDate
+	 * - "customerdob-MM/DD/YYYY" -> customerDOB (sent as-is)
+	 * - "shipdate-YYYY/MM/DD" -> shipByDate (sent as YYYY-MM-DD)
 	 * - "insurance-100" -> insuranceAmount
 	 * - monthly / bi-monthly / quarterly / prepaid -> subscriptionTag
 	 * - tag mapped in the ship-method mapping -> wsShipMethod
@@ -900,7 +1061,8 @@ class Weship_ACS_Sync_Order_Sync {
 
 			if ( false !== strpos( $lower, 'shipdate' ) ) {
 				$parts               = explode( '-', $tag, 2 );
-				$fields['ship_date'] = isset( $parts[1] ) ? date("Y-m-d", strtotime($parts[1])) : '';
+				$ship_date           = isset( $parts[1] ) ? $this->parse_tag_date( $parts[1], self::SHIP_DATE_TAG_FORMAT ) : null;
+				$fields['ship_date'] = $ship_date ? $ship_date->format( 'Y-m-d' ) : '';
 			}
 
 			if ( false !== strpos( $lower, 'insurance' ) ) {
@@ -925,6 +1087,67 @@ class Weship_ACS_Sync_Order_Sync {
 		}
 
 		return $fields;
+	}
+
+	/**
+	 * Validate the date-carrying order tags (matched the same way
+	 * extract_tag_fields() matches them):
+	 * - CustomerDOB-{DOB}: must be exactly MM/DD/YYYY, a real date, and not
+	 *   after today (site timezone).
+	 * - ShipDate-{DATE}: must be exactly YYYY/MM/DD, a real date, and not
+	 *   before today (site timezone). Today itself is allowed.
+	 *
+	 * @param array $tags Tags.
+	 * @return string Error message (one sentence per bad tag), or '' if all valid.
+	 */
+	private function get_tag_date_error( $tags ) {
+		$errors = array();
+		$today  = current_time( 'Y-m-d' );
+
+		foreach ( $tags as $tag ) {
+			$lower = strtolower( $tag );
+			$parts = explode( '-', $tag, 2 );
+			$value = isset( $parts[1] ) ? $parts[1] : '';
+
+			if ( false !== strpos( $lower, 'customerdob' ) ) {
+				$dob = $this->parse_tag_date( $value, self::DOB_TAG_FORMAT );
+				if ( ! $dob ) {
+					/* translators: %s: order tag */
+					$errors[] = sprintf( __( 'Invalid date in tag "%s": customer DOB must be in MM/DD/YYYY format (e.g. CustomerDOB-03/01/1994).', 'weship-acs-sync-for-woocommerce' ), $tag );
+				} elseif ( $dob->format( 'Y-m-d' ) > $today ) {
+					/* translators: %s: order tag */
+					$errors[] = sprintf( __( 'Invalid date in tag "%s": customer DOB cannot be in the future.', 'weship-acs-sync-for-woocommerce' ), $tag );
+				}
+			}
+
+			if ( false !== strpos( $lower, 'shipdate' ) ) {
+				$ship_date = $this->parse_tag_date( $value, self::SHIP_DATE_TAG_FORMAT );
+				if ( ! $ship_date ) {
+					/* translators: %s: order tag */
+					$errors[] = sprintf( __( 'Invalid date in tag "%s": ship date must be in YYYY/MM/DD format (e.g. ShipDate-2026/08/01).', 'weship-acs-sync-for-woocommerce' ), $tag );
+				} elseif ( $ship_date->format( 'Y-m-d' ) < $today ) {
+					/* translators: %s: order tag */
+					$errors[] = sprintf( __( 'Invalid date in tag "%s": ship date cannot be in the past.', 'weship-acs-sync-for-woocommerce' ), $tag );
+				}
+			}
+		}
+
+		return implode( ' ', $errors );
+	}
+
+	/**
+	 * Strictly parse a tag date: the value must match $format exactly
+	 * (zero-padded, no other separators) and be a real calendar date, so
+	 * e.g. "2026-08-01", "2026/8/1" or "2026/02/30" are all rejected.
+	 *
+	 * @param string $value  Date string from the tag.
+	 * @param string $format DateTime format, e.g. self::SHIP_DATE_TAG_FORMAT.
+	 * @return DateTimeImmutable|null
+	 */
+	private function parse_tag_date( $value, $format ) {
+		$date = DateTimeImmutable::createFromFormat( '!' . $format, (string) $value );
+
+		return ( $date && $date->format( $format ) === $value ) ? $date : null;
 	}
 
 	/**
@@ -974,6 +1197,7 @@ class Weship_ACS_Sync_Order_Sync {
 			array( 'tag' => 'VIAD_FXG', 'method' => 'VIAD_FXG', 'carrier' => 'FedEx' ),
 			array( 'tag' => 'VIAD_UPS', 'method' => 'VIAD_UPS', 'carrier' => 'UPS' ),
 			array( 'tag' => 'GLS_CPS', 'method' => 'GLS_CPS', 'carrier' => 'GLS Direct' ),
+			array( 'tag' => 'WANHUB', 'method' => 'WANHUB', 'carrier' => 'WANHUB' ),
 		);
 	}
 
