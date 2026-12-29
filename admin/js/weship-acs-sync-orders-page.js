@@ -145,30 +145,20 @@
 		} );
 	} );
 
-	function collectPrintData( field ) {
-		var orderIds = [], referenceIds = [], pdfUrls = [];
-		$( '.weship-acs-sync-order-check:checked' ).each( function () {
-			var url = $( this ).data( field );
-			if ( url ) {
-				orderIds.push( $( this ).data( 'order-id' ) );
-				referenceIds.push( $( this ).data( 'reference-id' ) );
-				pdfUrls.push( url );
-			}
-		} );
-		return { orderIds: orderIds, referenceIds: referenceIds, pdfUrls: pdfUrls };
-	}
+	// Document URLs are looked up server-side from ACS (getOrderDocuments),
+	// so only the selected order IDs are sent.
+	function createPrintJob( btn, jobType ) {
+		var orderIds = $( '.weship-acs-sync-order-check:checked' ).map( function () {
+			return $( this ).data( 'order-id' );
+		} ).get();
 
-	function createPrintJob( btn, field, jobType, emptyMessage ) {
-		var data = collectPrintData( field );
-		if ( ! data.orderIds.length ) {
-			alert( emptyMessage );
+		if ( ! orderIds.length ) {
+			alert( i18n.selectOrders );
 			return;
 		}
 		setButtonLoading( btn, true );
 		post( 'weship_acs_sync_create_print_job', {
-			'order_ids[]': data.orderIds,
-			'reference_ids[]': data.referenceIds,
-			'pdf_urls[]': data.pdfUrls,
+			'order_ids[]': orderIds,
 			job_type: jobType
 		}, function ( res ) {
 			alert( ( res.data && res.data.message ) || i18n.printJobCreated );
@@ -178,10 +168,10 @@
 	}
 
 	$( '#weship-acs-sync-print-labels' ).on( 'click', function () {
-		createPrintJob( $( this ), 'shipping-label', 'shipping_labels', i18n.noShippingLabels );
+		createPrintJob( $( this ), 'shipping_labels' );
 	} );
 
 	$( '#weship-acs-sync-print-slips' ).on( 'click', function () {
-		createPrintJob( $( this ), 'packing-slip', 'packing_slips', i18n.noPackingSlips );
+		createPrintJob( $( this ), 'packing_slips' );
 	} );
 } )( jQuery, window.weshipAcsSyncOrders || {} );

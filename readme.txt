@@ -4,7 +4,7 @@ Tags: woocommerce, shipping, fulfillment, oms, order management
 Requires at least: 5.8
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 2.0.9
+Stable tag: 2.0.10
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -96,6 +96,9 @@ It's an alternate ACS order feed (`/order/v2/process_order`) used by some accoun
 The Print Jobs feature merges PDFs with the `setasign/fpdi` and `setasign/fpdf` Composer packages, which aren't bundled with the plugin. Run `composer install` inside the plugin directory to install them.
 
 == Changelog ==
+
+= 2.0.10 =
+* Shipping labels and packing slips are now fetched live from ACS (`/order/getOrderDocuments`, channelType 3) instead of using the URLs saved on the order from the 800 Program (CCP) response. This applies to the Orders page's per-order "Shipping Label" / "Packing Slip" buttons, which now appear on every synced order and open the current document from ACS (or show a "not available yet" message), and to the bulk "Print Shipping Labels" / "Print Packing Slips" jobs, which look up all selected orders in one request and skip — and list — any order ACS has no document for.
 
 = 2.0.8 =
 * Renamed the plugin from "Weship ACS Sync for WooCommerce" to "WSE ACS Sync for WooCommerce" (display name only). The plugin folder/slug, text domain, class prefixes, function/constant prefixes, option keys, database tables, and REST namespace are unchanged, consistent with the 2.0.4 rename.

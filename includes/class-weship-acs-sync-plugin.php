@@ -100,7 +100,7 @@ final class Weship_ACS_Sync_Plugin {
 			// default/landing page) — must run before Settings so Orders
 			// appears above Settings in the submenu.
 			new Weship_ACS_Sync_Admin_Orders( $this->order_sync );
-			new Weship_ACS_Sync_Orders_Page( $this->order_sync, $this->logger, $this->print_jobs );
+			new Weship_ACS_Sync_Orders_Page( $this->order_sync, $this->logger, $this->print_jobs, $this->api );
 			new Weship_ACS_Sync_Settings();
 			new Weship_ACS_Sync_Print_Jobs_Page( $this->print_jobs );
 			new Weship_ACS_Sync_Product_Fields();

@@ -83,16 +83,41 @@ class Weship_ACS_Sync_Orders_Page {
 	private $print_jobs;
 
 	/**
+	 * ACS API client (used to fetch shipping labels / packing slips).
+	 *
+	 * @var Weship_ACS_Sync_Api_Client
+	 */
+	private $api;
+
+	/**
+	 * Document types: request value => getOrderDocuments response key.
+	 */
+	const DOCUMENT_TYPES = array(
+		'shipping_label' => 'shippingLabel',
+		'packing_slip'   => 'packingSlip',
+	);
+
+	/**
+	 * Print job types => document type they merge.
+	 */
+	const JOB_DOCUMENT_TYPES = array(
+		'shipping_labels' => 'shipping_label',
+		'packing_slips'   => 'packing_slip',
+	);
+
+	/**
 	 * Constructor.
 	 *
 	 * @param Weship_ACS_Sync_Order_Sync        $order_sync Order sync.
 	 * @param Weship_ACS_Sync_Logger            $logger     Logger.
 	 * @param Weship_ACS_Sync_Print_Job_Service $print_jobs Print job service.
+	 * @param Weship_ACS_Sync_Api_Client        $api        ACS API client.
 	 */
-	public function __construct( Weship_ACS_Sync_Order_Sync $order_sync, Weship_ACS_Sync_Logger $logger, Weship_ACS_Sync_Print_Job_Service $print_jobs ) {
+	public function __construct( Weship_ACS_Sync_Order_Sync $order_sync, Weship_ACS_Sync_Logger $logger, Weship_ACS_Sync_Print_Job_Service $print_jobs, Weship_ACS_Sync_Api_Client $api ) {
 		$this->order_sync = $order_sync;
 		$this->logger     = $logger;
 		$this->print_jobs = $print_jobs;
+		$this->api        = $api;
 
 		add_action( 'admin_menu', array( $this, 'add_menu' ) );
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_assets' ) );
@@ -100,6 +125,7 @@ class Weship_ACS_Sync_Orders_Page {
 		add_action( 'wp_ajax_weship_acs_sync_sync_order', array( $this, 'ajax_sync_order' ) );
 		add_action( 'wp_ajax_weship_acs_sync_cancel_order', array( $this, 'ajax_cancel_order' ) );
 		add_action( 'wp_ajax_weship_acs_sync_create_print_job', array( $this, 'ajax_create_print_job' ) );
+		add_action( 'admin_post_weship_acs_sync_open_document', array( $this, 'handle_open_document' ) );
 	}
 
 	/**
@@ -149,8 +175,7 @@ class Weship_ACS_Sync_Orders_Page {
 					'requestFailed'     => __( 'Request failed.', 'weship-acs-sync-for-woocommerce' ),
 					'confirmCancel'     => __( 'Are you sure you want to cancel this order in ACS?', 'weship-acs-sync-for-woocommerce' ),
 					'printJobCreated'   => __( 'Print job created.', 'weship-acs-sync-for-woocommerce' ),
-					'noShippingLabels'  => __( 'No shipping labels available for the selected orders.', 'weship-acs-sync-for-woocommerce' ),
-					'noPackingSlips'    => __( 'No packing slips available for the selected orders.', 'weship-acs-sync-for-woocommerce' ),
+					'selectOrders'      => __( 'Select at least one order.', 'weship-acs-sync-for-woocommerce' ),
 				),
 			)
 		);
@@ -239,7 +264,8 @@ class Weship_ACS_Sync_Orders_Page {
 			wp_send_json_error( array( 'message' => __( 'Order not found.', 'weship-acs-sync-for-woocommerce' ) ) );
 		}
 
-		$success = $this->order_sync->sync_order( $order );
+		// Manual sync always resends, even if ACS already has this exact request.
+		$success = $this->order_sync->sync_order( $order, false, true );
 
 		wp_send_json_success(
 			array(
@@ -282,27 +308,171 @@ class Weship_ACS_Sync_Orders_Page {
 
 	/**
 	 * AJAX: create a bulk print job from the selected orders.
+	 *
+	 * Document URLs are fetched live from ACS (getOrderDocuments) rather
+	 * than read from order meta. Orders ACS has no document for are skipped
+	 * and reported back in the response message.
 	 */
 	public function ajax_create_print_job() {
 		$this->check_ajax_permissions();
 
-		$order_ids     = isset( $_POST['order_ids'] ) ? array_map( 'absint', (array) wp_unslash( $_POST['order_ids'] ) ) : array();
-		$reference_ids = isset( $_POST['reference_ids'] ) ? array_map( 'sanitize_text_field', (array) wp_unslash( $_POST['reference_ids'] ) ) : array();
-		$pdf_urls      = isset( $_POST['pdf_urls'] ) ? array_map( 'sanitize_text_field', (array) wp_unslash( $_POST['pdf_urls'] ) ) : array();
-		$job_type      = isset( $_POST['job_type'] ) ? sanitize_key( wp_unslash( $_POST['job_type'] ) ) : '';
+		$order_ids = isset( $_POST['order_ids'] ) ? array_filter( array_map( 'absint', (array) wp_unslash( $_POST['order_ids'] ) ) ) : array();
+		$job_type  = isset( $_POST['job_type'] ) ? sanitize_key( wp_unslash( $_POST['job_type'] ) ) : '';
 
-		$job_id = $this->print_jobs->create_job( $order_ids, $reference_ids, $pdf_urls, $job_type );
+		if ( ! isset( self::JOB_DOCUMENT_TYPES[ $job_type ] ) ) {
+			wp_send_json_error( array( 'message' => __( 'Invalid job type.', 'weship-acs-sync-for-woocommerce' ) ) );
+		}
+
+		$orders = array();
+		foreach ( $order_ids as $order_id ) {
+			$order = wc_get_order( $order_id );
+			if ( $order && ! $order->has_status( 'cancelled' ) ) {
+				$orders[] = $order;
+			}
+		}
+
+		if ( empty( $orders ) ) {
+			wp_send_json_error( array( 'message' => __( 'Select at least one order.', 'weship-acs-sync-for-woocommerce' ) ) );
+		}
+
+		$order_numbers = array();
+		foreach ( $orders as $order ) {
+			$order_numbers[] = $this->order_sync->get_order_number( $order );
+		}
+
+		$documents = $this->api->get_order_documents( $order_numbers );
+
+		if ( is_wp_error( $documents ) ) {
+			wp_send_json_error( array( 'message' => $documents->get_error_message() ) );
+		}
+
+		$response_key = self::DOCUMENT_TYPES[ self::JOB_DOCUMENT_TYPES[ $job_type ] ];
+		$job_order_ids = array();
+		$reference_ids = array();
+		$pdf_urls      = array();
+		$missing       = array();
+
+		foreach ( $orders as $order ) {
+			$order_number = $this->order_sync->get_order_number( $order );
+			$url          = isset( $documents[ $order_number ][ $response_key ] ) ? $documents[ $order_number ][ $response_key ] : '';
+
+			if ( '' === $url ) {
+				$missing[] = $order_number;
+				continue;
+			}
+
+			$job_order_ids[] = $order->get_id();
+			$reference_ids[] = $order_number;
+			$pdf_urls[]      = $url;
+		}
+
+		if ( empty( $pdf_urls ) ) {
+			wp_send_json_error(
+				array(
+					'message' => 'shipping_labels' === $job_type
+						? __( 'ACS has no shipping labels for the selected orders.', 'weship-acs-sync-for-woocommerce' )
+						: __( 'ACS has no packing slips for the selected orders.', 'weship-acs-sync-for-woocommerce' ),
+				)
+			);
+		}
+
+		$job_id = $this->print_jobs->create_job( $job_order_ids, $reference_ids, $pdf_urls, $job_type );
 
 		if ( is_wp_error( $job_id ) ) {
 			wp_send_json_error( array( 'message' => $job_id->get_error_message() ) );
 		}
 
+		$message = __( 'Print job created. See the Print Jobs page for status.', 'weship-acs-sync-for-woocommerce' );
+
+		if ( $missing ) {
+			$message .= ' ' . sprintf(
+				/* translators: %s: comma-separated order numbers. */
+				__( 'Skipped (no document in ACS): %s', 'weship-acs-sync-for-woocommerce' ),
+				implode( ', ', $missing )
+			);
+		}
+
 		wp_send_json_success(
 			array(
 				'jobId'   => $job_id,
-				'message' => __( 'Print job created. See the Print Jobs page for status.', 'weship-acs-sync-for-woocommerce' ),
+				'message' => $message,
 			)
 		);
+	}
+
+	/**
+	 * Build the URL of a "view document" link for an order. The link goes
+	 * through handle_open_document(), which asks ACS for the current URL
+	 * and redirects to it.
+	 *
+	 * @param int    $order_id WooCommerce order ID.
+	 * @param string $doc_type shipping_label|packing_slip.
+	 * @return string
+	 */
+	private function document_link( $order_id, $doc_type ) {
+		return wp_nonce_url(
+			add_query_arg(
+				array(
+					'action'   => 'weship_acs_sync_open_document',
+					'order_id' => $order_id,
+					'doc'      => $doc_type,
+				),
+				admin_url( 'admin-post.php' )
+			),
+			self::NONCE . '_doc_' . $order_id
+		);
+	}
+
+	/**
+	 * admin-post: fetch an order's shipping label / packing slip from ACS
+	 * and redirect the browser to it.
+	 */
+	public function handle_open_document() {
+		$order_id = isset( $_GET['order_id'] ) ? absint( $_GET['order_id'] ) : 0;
+		$doc_type = isset( $_GET['doc'] ) ? sanitize_key( wp_unslash( $_GET['doc'] ) ) : '';
+
+		if ( ! current_user_can( 'edit_shop_orders' ) ) {
+			wp_die( esc_html__( 'Permission denied.', 'weship-acs-sync-for-woocommerce' ), '', array( 'response' => 403 ) );
+		}
+
+		check_admin_referer( self::NONCE . '_doc_' . $order_id );
+
+		$order = $order_id ? wc_get_order( $order_id ) : false;
+
+		if ( ! $order || ! isset( self::DOCUMENT_TYPES[ $doc_type ] ) ) {
+			wp_die( esc_html__( 'Invalid request.', 'weship-acs-sync-for-woocommerce' ), '', array( 'response' => 400 ) );
+		}
+
+		$order_number = $this->order_sync->get_order_number( $order );
+		$documents    = $this->api->get_order_documents( array( $order_number ), $order_id );
+
+		if ( is_wp_error( $documents ) ) {
+			wp_die( esc_html( $documents->get_error_message() ), esc_html__( 'ACS error', 'weship-acs-sync-for-woocommerce' ), array( 'response' => 502 ) );
+		}
+
+		$url = isset( $documents[ $order_number ][ self::DOCUMENT_TYPES[ $doc_type ] ] ) ? $documents[ $order_number ][ self::DOCUMENT_TYPES[ $doc_type ] ] : '';
+
+		if ( '' === $url ) {
+			wp_die(
+				esc_html(
+					sprintf(
+						'shipping_label' === $doc_type
+							/* translators: %s: order number. */
+							? __( 'ACS does not have a shipping label for order %s yet.', 'weship-acs-sync-for-woocommerce' )
+							/* translators: %s: order number. */
+							: __( 'ACS does not have a packing slip for order %s yet.', 'weship-acs-sync-for-woocommerce' ),
+						$order_number
+					)
+				),
+				esc_html__( 'Document not available', 'weship-acs-sync-for-woocommerce' ),
+				array( 'response' => 404 )
+			);
+		}
+
+		// The document lives on ACS's own storage (an external host), so
+		// wp_safe_redirect() would refuse it.
+		wp_redirect( $url ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect
+		exit;
 	}
 
 	/**
@@ -459,8 +629,10 @@ class Weship_ACS_Sync_Orders_Page {
 					<?php else : ?>
 						<?php foreach ( $orders as $order ) : ?>
 							<?php
+							// Only gates the Tracking button (a label was generated
+							// by the 800 Program); the label itself is fetched
+							// live from ACS via document_link().
 							$label              = (string) $order->get_meta( Weship_ACS_Sync_Order_Sync::META_LABEL );
-							$packing_slip       = (string) $order->get_meta( Weship_ACS_Sync_Order_Sync::META_PACKING_SLIP );
 							$is_ccp             = (int) $order->get_meta( Weship_ACS_Sync_Order_Sync::META_IS_CCP );
 							$cancel_msg         = (string) $order->get_meta( Weship_ACS_Sync_Order_Sync::META_CANCEL_MESSAGE );
 							$row_weather_hold   = (int) $order->get_meta( '_weship_acs_sync_weather_hold' );
@@ -471,9 +643,6 @@ class Weship_ACS_Sync_Orders_Page {
 								<th class="check-column">
 									<input type="checkbox" class="weship-acs-sync-order-check"
 										data-order-id="<?php echo esc_attr( $order->get_id() ); ?>"
-										data-reference-id="<?php echo esc_attr( $order->get_order_number() ); ?>"
-										data-shipping-label="<?php echo esc_attr( $label ); ?>"
-										data-packing-slip="<?php echo esc_attr( $packing_slip ); ?>"
 										<?php disabled( $order->has_status( 'cancelled' ) ); ?> />
 								</th>
 								<td><?php echo esc_html( $order->get_order_number() ); ?></td>
@@ -486,11 +655,9 @@ class Weship_ACS_Sync_Orders_Page {
 								<td><?php echo esc_html( $order->get_date_created() ? $order->get_date_created()->date_i18n( 'Y-m-d H:i' ) : '' ); ?></td>
 								<td>
 									<div class="weship-acs-sync-order-actions">
-										<?php if ( $label ) : ?>
-											<a class="button button-small" href="<?php echo esc_url( $label ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Shipping Label', 'weship-acs-sync-for-woocommerce' ); ?></a>
-										<?php endif; ?>
-										<?php if ( $packing_slip ) : ?>
-											<a class="button button-small" href="<?php echo esc_url( $packing_slip ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Packing Slip', 'weship-acs-sync-for-woocommerce' ); ?></a>
+										<?php if ( $ever_synced ) : ?>
+											<a class="button button-small" href="<?php echo esc_url( $this->document_link( $order->get_id(), 'shipping_label' ) ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Shipping Label', 'weship-acs-sync-for-woocommerce' ); ?></a>
+											<a class="button button-small" href="<?php echo esc_url( $this->document_link( $order->get_id(), 'packing_slip' ) ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Packing Slip', 'weship-acs-sync-for-woocommerce' ); ?></a>
 										<?php endif; ?>
 										<?php if ( $is_ccp && $tracking_url && $ever_synced && $label ) : ?>
 											<a class="button button-small" href="<?php echo esc_url( $tracking_url . $order->get_id() ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Tracking', 'weship-acs-sync-for-woocommerce' ); ?></a>

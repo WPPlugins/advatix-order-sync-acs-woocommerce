@@ -1198,6 +1198,9 @@ class Weship_ACS_Sync_Order_Sync {
 			array( 'tag' => 'VIAD_UPS', 'method' => 'VIAD_UPS', 'carrier' => 'UPS' ),
 			array( 'tag' => 'GLS_CPS', 'method' => 'GLS_CPS', 'carrier' => 'GLS Direct' ),
 			array( 'tag' => 'WANHUB', 'method' => 'WANHUB', 'carrier' => 'WANHUB' ),
+			array( 'tag' => 'D2A', 'method' => 'D2A', 'carrier' => 'D2A' ),
+			array( 'tag' => 'DGD', 'method' => 'DGD', 'carrier' => 'DGD' ),
+			array( 'tag' => 'SpeedX', 'method' => 'SpeedX', 'carrier' => 'SpeedX' ),
 		);
 	}
 

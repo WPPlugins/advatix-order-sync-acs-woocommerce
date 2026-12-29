@@ -209,7 +209,7 @@ class Weship_ACS_Sync_Admin_Orders {
 		}
 
 		echo '<p><label for="weship_acs_sync_tags"><strong>' . esc_html__( 'Weship tags', 'weship-acs-sync-for-woocommerce' ) . '</strong></label><br />';
-		echo '<input type="text" id="weship_acs_sync_tags" name="weship_acs_sync_tags" style="width:100%;" value="' . esc_attr( $tags ) . '" placeholder="IcePack, shipdate-20260801" />';
+		echo '<input type="text" id="weship_acs_sync_tags" name="weship_acs_sync_tags" style="width:100%;" value="' . esc_attr( $tags ) . '" placeholder="IcePack, ShipDate-2026/08/01" />';
 		echo '<span class="description">' . esc_html__( 'Comma separated. Saved before syncing.', 'weship-acs-sync-for-woocommerce' ) . '</span></p>';
 
 		echo '<p><label for="weship_acs_sync_gift_note"><strong>' . esc_html__( 'Gift note', 'weship-acs-sync-for-woocommerce' ) . '</strong></label><br />';

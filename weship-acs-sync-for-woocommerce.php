@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       WSE ACS Sync for WooCommerce
  * Description:       Connects WooCommerce with ACS (Weship). Syncs orders to ACS for fulfillment and receives shipment status, tracking, inventory and weather-hold updates back into WooCommerce.
- * Version:           2.0.9
+ * Version:           2.0.10
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            Advatix
@@ -20,7 +20,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'WESHIP_ACS_SYNC_VERSION', '2.0.9' );
+define( 'WESHIP_ACS_SYNC_VERSION', '2.0.10' );
 define( 'WESHIP_ACS_SYNC_DB_VERSION', '3' );
 define( 'WESHIP_ACS_SYNC_FILE', __FILE__ );
 define( 'WESHIP_ACS_SYNC_PATH', plugin_dir_path( __FILE__ ) );
